@@ -60,6 +60,8 @@ struct _XfceAppfinderActions
   GSList        *actions;
 };
 
+static guint actions_changed_signal;
+
 typedef enum
 {
   XFCE_APPFINDER_ACTION_TYPE_PREFIX,
@@ -93,6 +95,10 @@ xfce_appfinder_actions_class_init (XfceAppfinderActionsClass *klass)
 
   gobject_class = G_OBJECT_CLASS (klass);
   gobject_class->finalize = xfce_appfinder_actions_finalize;
+
+  actions_changed_signal = g_signal_new ("changed", G_TYPE_FROM_CLASS (klass),
+                                         G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+                                         G_TYPE_NONE, 0);
 }
 
 
@@ -390,6 +396,7 @@ static gboolean
 xfce_appfinder_actions_reload_idle (gpointer data)
 {
   xfce_appfinder_actions_load (XFCE_APPFINDER_ACTIONS (data), TRUE);
+  g_signal_emit (data, actions_changed_signal, 0);
   return FALSE;
 }
 
@@ -520,6 +527,7 @@ xfce_appfinder_actions_changed (XfconfChannel        *channel,
                   action->save = g_value_get_boolean (value);
                 }
 
+              g_signal_emit (actions, actions_changed_signal, 0);
               break;
             }
         }
@@ -626,6 +634,7 @@ xfce_appfinder_actions_get_unique_id (XfceAppfinderActions *actions)
 gchar *
 xfce_appfinder_actions_execute (XfceAppfinderActions  *actions,
                                 const gchar           *text,
+                                const gchar          **name,
                                 gboolean              *save_cmd,
                                 GError               **error)
 {
@@ -695,6 +704,8 @@ xfce_appfinder_actions_execute (XfceAppfinderActions  *actions,
 
       if (found)
         {
+          if (name != NULL)
+            *name = action->name;
           if (save_cmd != NULL)
             *save_cmd = action->save;
           break;
