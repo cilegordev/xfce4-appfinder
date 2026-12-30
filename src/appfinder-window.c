@@ -106,6 +106,11 @@ static void       xfce_appfinder_window_property_changed              (XfconfCha
 static gboolean   xfce_appfinder_window_item_visible                  (GtkTreeModel                *model,
                                                                        GtkTreeIter                 *iter,
                                                                        gpointer                     data);
+static void       xfce_appfinder_window_item_value                    (GtkTreeModel                *model,
+                                                                       GtkTreeIter                 *iter,
+                                                                       GValue                      *value,
+                                                                       gint                         column,
+                                                                       gpointer                     data);
 static void       xfce_appfinder_window_item_changed                  (XfceAppfinderWindow         *window);
 static void       xfce_appfinder_window_row_activated                 (XfceAppfinderWindow         *window);
 static void       xfce_appfinder_window_icon_theme_changed            (XfceAppfinderWindow         *window);
@@ -144,6 +149,9 @@ struct _XfceAppfinderWindow
   XfceAppfinderCategoryModel *category_model;
 
   XfceAppfinderActions       *actions;
+  gchar                      *action_command;
+  gchar                      *action_icon_text;
+  gchar                      *action_markup;
 
   GtkIconTheme               *icon_theme;
 
@@ -465,6 +473,9 @@ xfce_appfinder_window_finalize (GObject *object)
 
   if (window->actions != NULL)
     g_object_unref (G_OBJECT (window->actions));
+  g_free (window->action_command);
+  g_free (window->action_icon_text);
+  g_free (window->action_markup);
 
   if (window->filter_category != NULL)
     g_object_unref (G_OBJECT (window->filter_category));
@@ -871,8 +882,16 @@ xfce_appfinder_window_view (XfceAppfinderWindow *window)
 
   if (window->filter_model == NULL)
     {
+      GType column_types[XFCE_APPFINDER_MODEL_N_COLUMNS];
+
+      for (gint i = 0; i < XFCE_APPFINDER_MODEL_N_COLUMNS; i++)
+        column_types[i] = gtk_tree_model_get_column_type (GTK_TREE_MODEL (window->model), i);
+
       window->filter_model = gtk_tree_model_filter_new (GTK_TREE_MODEL (window->model), NULL);
       gtk_tree_model_filter_set_visible_func (GTK_TREE_MODEL_FILTER (window->filter_model), xfce_appfinder_window_item_visible, window, NULL);
+      gtk_tree_model_filter_set_modify_func (GTK_TREE_MODEL_FILTER (window->filter_model),
+                                             XFCE_APPFINDER_MODEL_N_COLUMNS, column_types,
+                                             xfce_appfinder_window_item_value, window, NULL);
     }
 
   if (window->sort_model == NULL)
@@ -1467,6 +1486,64 @@ xfce_appfinder_window_completion_match_func (GtkEntryCompletion *completion,
 
 
 
+static void
+xfce_appfinder_window_actions_changed (XfceAppfinderWindow *window)
+{
+  if (gtk_widget_get_visible (window->paned))
+    xfce_appfinder_window_entry_changed (window);
+}
+
+
+
+static void
+xfce_appfinder_window_ensure_actions (XfceAppfinderWindow *window)
+{
+  if (window->actions == NULL)
+    {
+      window->actions = xfce_appfinder_actions_get ();
+      g_signal_connect_object (window->actions, "changed",
+                               G_CALLBACK (xfce_appfinder_window_actions_changed), window, G_CONNECT_SWAPPED);
+    }
+}
+
+
+
+static void
+xfce_appfinder_window_update_action (XfceAppfinderWindow *window,
+                                     const gchar         *text)
+{
+  const gchar *name = NULL;
+  gchar       *command = NULL;
+  GError      *error = NULL;
+
+  g_clear_pointer (&window->action_command, g_free);
+  g_clear_pointer (&window->action_icon_text, g_free);
+  g_clear_pointer (&window->action_markup, g_free);
+
+  if (!IS_STRING (text))
+    return;
+
+  xfce_appfinder_window_ensure_actions (window);
+  command = xfce_appfinder_actions_execute (window->actions, text, &name, NULL, &error);
+  g_clear_error (&error);
+  if (IS_STRING (command))
+    {
+      guint icon_size;
+
+      if (!IS_STRING (name))
+        name = _("Custom Action");
+      g_object_get (window->model, "icon-size", &icon_size, NULL);
+      window->action_command = command;
+      window->action_icon_text = g_strconcat (name, "\n", command, NULL);
+      window->action_markup = xfce_appfinder_model_format_abstract (name, command,
+          icon_size < XFCE_APPFINDER_ICON_SIZE_SMALL);
+    }
+  else
+    g_free (command);
+}
+
+
+
 static gboolean
 xfce_appfinder_window_entry_changed_idle (gpointer data)
 {
@@ -1481,6 +1558,9 @@ xfce_appfinder_window_entry_changed_idle (gpointer data)
 
   if (gtk_widget_get_visible (window->paned))
     {
+      gboolean had_action = window->action_command != NULL;
+      gboolean reset_icon_model;
+
       g_free (window->filter_text);
 
       if (IS_STRING (text))
@@ -1494,10 +1574,21 @@ xfce_appfinder_window_entry_changed_idle (gpointer data)
           window->filter_text = NULL;
         }
 
-      APPFINDER_DEBUG ("refilter entry");
+      xfce_appfinder_window_update_action (window, text);
+      reset_icon_model = GTK_IS_ICON_VIEW (window->view)
+          && (had_action || window->action_command != NULL)
+          && gtk_tree_model_iter_n_children (window->sort_model, NULL) > (had_action && window->action_command != NULL);
 
+      /* Detach before refiltering can remove or shift referenced icon rows. */
+      if (reset_icon_model)
+        gtk_icon_view_set_model (GTK_ICON_VIEW (window->view), NULL);
+
+      APPFINDER_DEBUG ("refilter entry");
       gtk_tree_model_filter_refilter (GTK_TREE_MODEL_FILTER (window->filter_model));
       APPFINDER_DEBUG ("FILTER TEXT: %s\n", window->filter_text);
+
+      if (reset_icon_model)
+        gtk_icon_view_set_model (GTK_ICON_VIEW (window->view), window->sort_model);
 
       if (GTK_IS_TREE_VIEW (window->view))
         {
@@ -1510,6 +1601,12 @@ xfce_appfinder_window_entry_changed_idle (gpointer data)
               gtk_tree_selection_unselect_all (selection);
 
               /* reset cursor */
+              path = gtk_tree_path_new_first ();
+              gtk_tree_view_set_cursor (GTK_TREE_VIEW (window->view), path, NULL, FALSE);
+              gtk_tree_path_free (path);
+            }
+          else if (window->action_command != NULL)
+            {
               path = gtk_tree_path_new_first ();
               gtk_tree_view_set_cursor (GTK_TREE_VIEW (window->view), path, NULL, FALSE);
               gtk_tree_path_free (path);
@@ -1527,6 +1624,14 @@ xfce_appfinder_window_entry_changed_idle (gpointer data)
             {
               /* if filter is empty, clear selection */
               gtk_icon_view_unselect_all (GTK_ICON_VIEW (window->view));
+            }
+          else if (window->action_command != NULL)
+            {
+              path = gtk_tree_path_new_first ();
+              gtk_icon_view_select_path (GTK_ICON_VIEW (window->view), path);
+              gtk_icon_view_set_cursor (GTK_ICON_VIEW (window->view), path, NULL, FALSE);
+              gtk_icon_view_scroll_to_path (GTK_ICON_VIEW (window->view), path, FALSE, 0, 0);
+              gtk_tree_path_free (path);
             }
           else if (gtk_icon_view_get_visible_range (GTK_ICON_VIEW (window->view), &path, NULL))
             {
@@ -1952,8 +2057,7 @@ static void
 xfce_appfinder_window_preferences (XfceAppfinderWindow *window)
 {
   /* preload the actions, to make sure there are default values */
-  if (window->actions == NULL)
-    window->actions = xfce_appfinder_actions_get ();
+  xfce_appfinder_window_ensure_actions (window);
 
   xfce_appfinder_preferences_show (window);
 }
@@ -1975,6 +2079,8 @@ xfce_appfinder_window_property_changed (XfconfChannel       *channel,
     }
   else if (g_strcmp0 (prop, "/item-icon-size") == 0)
     {
+      if (window->action_command != NULL)
+        xfce_appfinder_window_entry_changed (window);
       if (GTK_IS_ICON_VIEW (window->view))
         xfce_appfinder_window_set_item_width (window);
     }
@@ -2024,11 +2130,49 @@ xfce_appfinder_window_item_visible (GtkTreeModel *model,
   XfceAppfinderWindow *window = XFCE_APPFINDER_WINDOW (data);
   const gchar *filter_string = gtk_entry_get_text (GTK_ENTRY (window->entry));
 
+  if (xfce_appfinder_model_is_action (window->model, iter))
+    return window->action_command != NULL;
+
   return xfce_appfinder_model_get_visible (XFCE_APPFINDER_MODEL (model),
                                            iter,
                                            window->filter_category,
                                            filter_string,
                                            window->filter_text);
+}
+
+
+
+static void
+xfce_appfinder_window_item_value (GtkTreeModel *model,
+                                  GtkTreeIter  *iter,
+                                  GValue       *value,
+                                  gint          column,
+                                  gpointer      data)
+{
+  XfceAppfinderWindow *window = data;
+  GtkTreeIter child_iter;
+
+  gtk_tree_model_filter_convert_iter_to_child_iter (GTK_TREE_MODEL_FILTER (model), &child_iter, iter);
+  if (xfce_appfinder_model_is_action (window->model, &child_iter))
+    {
+      switch (column)
+        {
+        case XFCE_APPFINDER_MODEL_COLUMN_ABSTRACT:
+        case XFCE_APPFINDER_MODEL_COLUMN_TOOLTIP:
+          g_value_set_static_string (value, window->action_markup);
+          return;
+        case XFCE_APPFINDER_MODEL_COLUMN_TITLE:
+          g_value_set_static_string (value, window->action_icon_text);
+          return;
+        case XFCE_APPFINDER_MODEL_COLUMN_COMMAND:
+          g_value_set_static_string (value, window->action_command);
+          return;
+        }
+    }
+
+  /* The filter initializes the value before calling the modify function. */
+  g_value_unset (value);
+  gtk_tree_model_get_value (GTK_TREE_MODEL (window->model), &child_iter, column, value);
 }
 
 
@@ -2126,11 +2270,10 @@ xfce_appfinder_window_execute_command (const gchar          *text,
   if (!IS_STRING (text))
     return TRUE;
 
-  if (window->actions == NULL)
-    window->actions = xfce_appfinder_actions_get ();
+  xfce_appfinder_window_ensure_actions (window);
 
   /* try to match a custom action */
-  action_cmd = xfce_appfinder_actions_execute (window->actions, text, save_cmd, error);
+  action_cmd = xfce_appfinder_actions_execute (window->actions, text, NULL, save_cmd, error);
   if (*error != NULL)
     return FALSE;
   else if (action_cmd != NULL)
@@ -2218,6 +2361,12 @@ xfce_appfinder_window_execute (XfceAppfinderWindow *window,
             }
 
           gtk_tree_model_filter_convert_iter_to_child_iter (GTK_TREE_MODEL_FILTER (child_model), &child_iter, &iter);
+          if (xfce_appfinder_model_is_action (window->model, &child_iter))
+            {
+              g_free (uri);
+              goto entry_execute;
+            }
+
           result = xfce_appfinder_model_execute (window->model, &child_iter, screen, &regular_command, NULL, &error);
 
           xfce_appfinder_window_update_frecency (window, model, uri);
@@ -2366,6 +2515,32 @@ xfce_appfinder_window_set_expanded (XfceAppfinderWindow *window,
 
 
 
+static gboolean
+xfce_appfinder_window_sort_action (GtkTreeModel *model,
+                                   GtkTreeIter  *a,
+                                   GtkTreeIter  *b,
+                                   gint         *result)
+{
+  GtkTreeModelFilter *filter = GTK_TREE_MODEL_FILTER (model);
+  XfceAppfinderModel *child_model = XFCE_APPFINDER_MODEL (gtk_tree_model_filter_get_model (filter));
+  GtkTreeIter         child_a, child_b;
+  gboolean            action_a, action_b;
+
+  gtk_tree_model_filter_convert_iter_to_child_iter (filter, &child_a, a);
+  gtk_tree_model_filter_convert_iter_to_child_iter (filter, &child_b, b);
+  action_a = xfce_appfinder_model_is_action (child_model, &child_a);
+  action_b = xfce_appfinder_model_is_action (child_model, &child_b);
+  if (action_a || action_b)
+    {
+      *result = (gint) action_b - (gint) action_a;
+      return TRUE;
+    }
+
+  return FALSE;
+}
+
+
+
 static gint
 xfce_appfinder_window_sort_items (GtkTreeModel *model,
                                   GtkTreeIter  *a,
@@ -2377,6 +2552,9 @@ xfce_appfinder_window_sort_items (GtkTreeModel *model,
   gint          result = -1;
 
   appfinder_return_val_if_fail (GTK_IS_ENTRY (entry), 0);
+
+  if (xfce_appfinder_window_sort_action (model, a, b, &result))
+    return result;
 
   normalized = g_utf8_normalize (gtk_entry_get_text (GTK_ENTRY (entry)), -1, G_NORMALIZE_ALL);
   casefold = g_utf8_casefold (normalized, -1);
@@ -2424,6 +2602,10 @@ xfce_appfinder_window_sort_items_frecency  (GtkTreeModel *model,
   guint        a_freq, b_freq;
   guint64      a_rec, b_rec;
   guint        a_res, b_res;
+  gint         result;
+
+  if (xfce_appfinder_window_sort_action (model, a, b, &result))
+    return result;
 
   gtk_tree_model_get (model, a, XFCE_APPFINDER_MODEL_COLUMN_FREQUENCY, &a_freq, -1);
   gtk_tree_model_get (model, b, XFCE_APPFINDER_MODEL_COLUMN_FREQUENCY, &b_freq, -1);
