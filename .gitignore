@@ -45,3 +45,8 @@ src/xfce4-appfinder
 *.o
 *.tar.bz2
 *.tar.gz
+
+panel-plugin/.deps/
+panel-plugin/.libs/
+*.la
+*.lo

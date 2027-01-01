@@ -1,0 +1,7 @@
+[Xfce Panel]
+Type=X-XFCE-PanelPlugin
+Name=Search Box
+Comment=Windows 11 style search box
+Icon=org.xfce.appfinder
+X-XFCE-Module=searchbox
+X-XFCE-API=2.0
